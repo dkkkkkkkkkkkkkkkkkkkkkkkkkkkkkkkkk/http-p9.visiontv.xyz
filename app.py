@@ -4,8 +4,6 @@ import random
 import string
 import json
 import os
-import urllib.request
-import urllib.error
 from datetime import datetime, timedelta
 
 app = Flask(__name__)
@@ -37,7 +35,6 @@ def random_string(length=8):
     return ''.join(random.choices(string.ascii_lowercase + string.digits, k=length))
 
 def random_date(min_days=30, max_days=62):
-    """1 ay ile 2 ay arası random bir tarih üret"""
     days = random.randint(min_days, max_days)
     return (datetime.now() + timedelta(days=days)).strftime('%Y-%m-%d')
 
@@ -56,6 +53,53 @@ def admin_required(f):
             )
         return f(*args, **kwargs)
     return decorated
+
+# === M3U AYRIŞTIRMA FONKSİYONU ===
+def parse_m3u_content(content):
+    """
+    M3U içeriğini ayrıştırır.
+    Her kanal için: id, name, url, genre (kategori), logo
+    """
+    channels = []
+    counter = 1
+    current_name = ""
+    current_logo = ""
+    current_genre = "Genel"
+
+    for line in content.split('\n'):
+        line = line.strip()
+
+        # EXTINF satırı - metadata burada
+        if line.startswith('#EXTINF:'):
+            # tvg-logo="..." yakala
+            logo_match = re.search(r'tvg-logo=["\'](.*?)["\']', line)
+            current_logo = logo_match.group(1) if logo_match else ""
+
+            # group-title="..." yakala (KATEGORİ)
+            group_match = re.search(r'group-title=["\'](.*?)["\']', line)
+            current_genre = group_match.group(1) if group_match else "Genel"
+
+            # Kanal adını al (virgülden sonrası)
+            if ',' in line:
+                current_name = line.split(',', 1)[1].strip()
+
+        # URL satırı
+        elif line.startswith('http://') or line.startswith('https://'):
+            if current_name:
+                channels.append({
+                    "id": str(counter),
+                    "name": current_name,
+                    "url": line,
+                    "genre": current_genre,
+                    "logo": current_logo
+                })
+                counter += 1
+                # Reset
+                current_name = ""
+                current_logo = ""
+                current_genre = "Genel"
+
+    return channels
 
 # === ADMIN PANEL ŞABLONU ===
 ADMIN_TEMPLATE = r"""
@@ -120,7 +164,6 @@ ADMIN_TEMPLATE = r"""
             border-radius: 8px;
             font-size: 14px;
             outline: none;
-            transition: border 0.2s;
         }
         input:focus, textarea:focus { border-color: #2563eb; }
         button {
@@ -154,7 +197,7 @@ ADMIN_TEMPLATE = r"""
         .flex-row button { flex: 0 0 auto; padding: 12px 20px; }
 
         .table-wrapper {
-            max-height: 350px;
+            max-height: 400px;
             overflow-y: auto;
             border: 1px solid #22314d;
             border-radius: 8px;
@@ -205,9 +248,44 @@ ADMIN_TEMPLATE = r"""
         .msg { padding: 10px 14px; border-radius: 6px; margin-bottom: 12px; font-size: 0.9rem; }
         .msg-success { background: #064e3b; border: 1px solid #10b981; color: #6ee7b7; }
         .msg-error { background: #450a0a; border: 1px solid #ef4444; color: #fca5a5; }
+
+        .file-input-wrapper {
+            position: relative;
+            margin-bottom: 15px;
+        }
+        .file-input-wrapper input[type="file"] {
+            padding: 25px 20px;
+            border: 1px dashed #2563eb;
+            background: #090d16;
+            cursor: pointer;
+            text-align: center;
+        }
+        .file-input-wrapper input[type="file"]::file-selector-button {
+            background: #2563eb;
+            color: #fff;
+            border: none;
+            padding: 8px 18px;
+            border-radius: 6px;
+            cursor: pointer;
+            margin-right: 15px;
+            font-weight: 600;
+        }
+        .file-input-wrapper input[type="file"]::file-selector-button:hover {
+            background: #1d4ed8;
+        }
+
         ::-webkit-scrollbar { width: 6px; }
         ::-webkit-scrollbar-track { background: #0c1220; }
         ::-webkit-scrollbar-thumb { background: #22314d; border-radius: 4px; }
+
+        .genre-badge {
+            display: inline-block;
+            background: #1a2744;
+            color: #94a3b8;
+            padding: 2px 10px;
+            border-radius: 12px;
+            font-size: 0.8rem;
+        }
     </style>
 </head>
 <body>
@@ -217,6 +295,7 @@ ADMIN_TEMPLATE = r"""
                 <h1>Xtream <span>//</span> M3U Panel</h1>
                 <div class="stats" style="margin-top: 4px;">
                     Kanal: {{ channels|length }} &nbsp;|&nbsp; Kullanıcı: {{ users|length }}
+                    &nbsp;|&nbsp; Kategori: {{ genre_count }}
                 </div>
             </div>
             <div style="font-size: 0.85rem; color: #94a3b8;">
@@ -227,7 +306,7 @@ ADMIN_TEMPLATE = r"""
         <div class="info-box">
             <div><strong>M3U Link:</strong> http://{{ host }}/get.php?username=KULLANICI&password=SIFRE&type=m3u_plus</div>
             <div style="margin-top: 6px; color: #94a3b8; font-size: 0.85rem;">
-                Bu linki TiviMate, IPTV Smarters, VLC, OTT Navigator ile kullanabilirsin.
+                Bu linki TiviMate, IPTV Smarters, VLC, OTT Navigator ile kullan.
             </div>
         </div>
 
@@ -239,15 +318,17 @@ ADMIN_TEMPLATE = r"""
         {% endif %}
 
         <div class="grid-2">
-            <!-- M3U URL'DEN YÜKLE -->
-            <div class="box">
-                <h2>M3U Linkinden Yükle</h2>
-                <form action="/admin/load-from-url" method="POST">
-                    <input type="url" name="m3u_url" placeholder="http://site.com/get.php?username=...&password=...&type=m3u_plus" required style="margin-bottom: 10px;">
-                    <button type="submit" class="btn-green">KANALLARI ÇEK &amp; YÜKLE</button>
+            <!-- M3U DOSYASI YÜKLE (KENDİ DOSYAN) -->
+            <div class="box" style="border-color: #10b981;">
+                <h2>📂 Kendi M3U Dosyanı Yükle</h2>
+                <form action="/admin/upload-m3u" method="POST" enctype="multipart/form-data">
+                    <div class="file-input-wrapper">
+                        <input type="file" name="m3u_file" accept=".m3u,.txt,.m3u8" required>
+                    </div>
+                    <button type="submit" class="btn-green">KANALLARI AYRIŞTIR &amp; YÜKLE</button>
                 </form>
-                <div style="margin-top: 12px; color: #64748b; font-size: 0.8rem;">
-                    Site IP banlıyorsa sunucundan çekmeyi dene, çoğu xtream panel buna izin verir.
+                <div style="margin-top: 10px; color: #64748b; font-size: 0.8rem;">
+                    Kanal adı, logosu, linki ve kategorisi (group-title) otomatik ayrıştırılır.
                 </div>
             </div>
 
@@ -261,13 +342,13 @@ ADMIN_TEMPLATE = r"""
                     </div>
                 </form>
                 <div style="margin-top: 8px; color: #64748b; font-size: 0.8rem;">
-                    Her kullanıcıya random kullanıcı adı + şifre + 1-2 ay arası vade atanır.
+                    Random kullanıcı adı + şifre + 1-2 ay arası vade.
                 </div>
             </div>
         </div>
 
         <div class="grid-2">
-            <!-- KULLANICI EKLE (MANUEL) -->
+            <!-- KULLANICI YÖNETİMİ -->
             <div class="box">
                 <h2>Manuel Kullanıcı Ekle</h2>
                 <form action="/admin/add-user" method="POST">
@@ -320,7 +401,7 @@ ADMIN_TEMPLATE = r"""
                                 <td style="color: #64748b;">{{ c.id }}</td>
                                 <td><img class="channel-logo" src="{{ c.logo }}" onerror="this.style.display='none'"></td>
                                 <td>{{ c.name }}</td>
-                                <td style="color: #94a3b8;">{{ c.genre }}</td>
+                                <td><span class="genre-badge">{{ c.genre }}</span></td>
                             </tr>
                             {% endfor %}
                         </tbody>
@@ -329,7 +410,7 @@ ADMIN_TEMPLATE = r"""
                 {% else %}
                 <div style="text-align: center; padding: 40px 20px; color: #64748b;">
                     Henüz kanal yüklenmedi.<br>
-                    Yukarıdaki M3U linkini yapıştırıp "Kanalları Çek &amp; Yükle" butonuna bas.
+                    Yukarıdaki "Kendi M3U Dosyanı Yükle" bölümünden dosyanı seçip yükle.
                 </div>
                 {% endif %}
             </div>
@@ -346,7 +427,7 @@ ADMIN_TEMPLATE = r"""
         </div>
 
         <div style="text-align: center; margin-top: 25px; color: #475569; font-size: 0.8rem; border-top: 1px solid #1a2744; padding-top: 18px;">
-            Xtream M3U Panel — v1.0
+            Xtream M3U Panel — v2.0
         </div>
     </div>
 </body>
@@ -360,80 +441,52 @@ ADMIN_TEMPLATE = r"""
 @app.route('/admin')
 @admin_required
 def admin_dashboard():
+    # Benzersiz kategori sayısını hesapla
+    genres = set(ch.get('genre', 'Genel') for ch in DATA_STORE["channels"])
+    
     return render_template_string(
         ADMIN_TEMPLATE,
         channels=DATA_STORE["channels"],
         users=DATA_STORE.get("users", []),
         host=request.host,
         msg=request.args.get('msg', ''),
-        err=request.args.get('err', '')
+        err=request.args.get('err', ''),
+        genre_count=len(genres)
     )
 
 @app.route('/')
 def index():
     return redirect(url_for('admin_dashboard'))
 
-# ---- M3U URL'DEN YÜKLE ----
+# ---- M3U DOSYASINDAN YÜKLE (KENDİ DOSYAN) ----
 
-@app.route('/admin/load-from-url', methods=['POST'])
+@app.route('/admin/upload-m3u', methods=['POST'])
 @admin_required
-def load_from_url():
-    m3u_url = request.form.get('m3u_url', '').strip()
-
-    if not m3u_url:
-        return redirect(url_for('admin_dashboard', err='URL gerekli'))
+def upload_m3u():
+    file = request.files.get('m3u_file')
+    
+    if not file or file.filename == '':
+        return redirect(url_for('admin_dashboard', err='Lütfen bir M3U dosyası seç'))
 
     try:
-        req = urllib.request.Request(
-            m3u_url,
-            headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            }
-        )
-        with urllib.request.urlopen(req, timeout=30) as response:
-            content = response.read().decode('utf-8', errors='ignore')
+        content = file.read().decode('utf-8', errors='ignore')
     except Exception as e:
-        return redirect(url_for('admin_dashboard', err=f'URL çekilemedi: {str(e)[:100]}'))
+        return redirect(url_for('admin_dashboard', err=f'Dosya okunamadı: {str(e)[:50]}'))
 
     # M3U ayrıştır
-    parsed_channels = []
-    counter = 1
-    current_name = ""
-    current_logo = ""
-    current_genre = "Genel"
+    channels = parse_m3u_content(content)
 
-    for line in content.split('\n'):
-        line = line.strip()
-        if line.startswith('#EXTINF:'):
-            logo_match = re.search(r'tvg-logo=["\'](.*?)["\']', line)
-            if logo_match:
-                current_logo = logo_match.group(1)
-            group_match = re.search(r'group-title=["\'](.*?)["\']', line)
-            if group_match:
-                current_genre = group_match.group(1)
-            if ',' in line:
-                current_name = line.split(',', 1)[1].strip()
-        elif line.startswith('http://') or line.startswith('https://'):
-            if current_name:
-                parsed_channels.append({
-                    "id": str(counter),
-                    "name": current_name,
-                    "url": line,
-                    "genre": current_genre,
-                    "logo": current_logo
-                })
-                counter += 1
-                current_name = ""
-                current_logo = ""
-                current_genre = "Genel"
+    if not channels:
+        return redirect(url_for('admin_dashboard', err='Hiç kanal bulunamadı. Dosyanın geçerli bir M3U formatında olduğundan emin ol.'))
 
-    if not parsed_channels:
-        return redirect(url_for('admin_dashboard', err='Hiç kanal bulunamadı, M3U linkini kontrol et'))
-
-    DATA_STORE["channels"] = parsed_channels
+    DATA_STORE["channels"] = channels
     save_data(DATA_STORE)
 
-    return redirect(url_for('admin_dashboard', msg=f'{len(parsed_channels)} kanal başarıyla yüklendi'))
+    # Kategori sayısını bul
+    genres = set(ch.get('genre', 'Genel') for ch in channels)
+
+    return redirect(url_for('admin_dashboard', 
+        msg=f'✅ {len(channels)} kanal başarıyla yüklendi! ({len(genres)} farklı kategori)'))
 
 # ---- RANDOM KULLANICI ÜRET ----
 
@@ -452,7 +505,7 @@ def generate_users():
     for _ in range(count):
         username = random_string(8)
         password = random_string(10)
-        expiry = random_date(30, 62)  # 1 ay ile 2 ay arası
+        expiry = random_date(30, 62)  # 1-2 ay
 
         DATA_STORE["users"].append({
             "username": username,
@@ -463,9 +516,9 @@ def generate_users():
         })
 
     save_data(DATA_STORE)
-    return redirect(url_for('admin_dashboard', msg=f'{count} adet random kullanıcı oluşturuldu'))
+    return redirect(url_for('admin_dashboard', msg=f'✅ {count} adet random kullanıcı oluşturuldu'))
 
-# ---- MANUEL KULLANICI EKLE ----
+# ---- MANUEL KULLANICI İŞLEMLERİ ----
 
 @app.route('/admin/add-user', methods=['POST'])
 @admin_required
